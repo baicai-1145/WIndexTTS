@@ -157,6 +157,7 @@ pip install windextts                    # 核心（纯 torch，零 JIT 编译�
 pip install 'windextts[server]'         # HTTP API（/v1/audio/speech）
 pip install 'windextts[webui]'          # Gradio WebUI
 pip install 'windextts[quant]'          # W4A16 INT4 加速（可选）
+                                        # Linux/macOS → torchao；Windows → bitsandbytes（自动装，预编译内核）
 
 # Apple Silicon（MLX 后端，Metal 加速）：核心包同样包含 windextts_mlx 子包，
 # 用 [mlx] extra 一条命令装好 MLX 运行时

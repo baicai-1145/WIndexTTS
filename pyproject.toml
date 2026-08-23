@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "windextts"
-version = "0.4.0"
+version = "0.5.0"
 description = "Windows-priority, zero-JIT-compile, pure-torch accelerated inference for IndexTTS-2.5"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -41,6 +41,7 @@ dependencies = [
     "numpy>=1.24",
     "pyyaml>=6.0",
     "scipy>=1.10",   # BigVGAN 滤波器组可能需要；非神经路径
+    "bitsandbytes>=0.50; sys_platform == 'win32'",   # W4A16 backend on Windows: official prebuilt CUDA kernels, no MSVC needed
 ]
 
 [project.urls]
@@ -51,7 +52,14 @@ Issues = "https://github.com/baicai-1145/WIndexTTS/issues"
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-xdist"]
 webui = ["gradio>=4.0"]
-quant = ["torchao>=0.5"]  # W4A16 INT4 GPT quantization (optional accelerator)
+# W4A16 INT4 GPT quantization, per-platform backends:
+#   Linux/macOS: torchao int4 tinygemm (>=0.14 needs fbgemm-gpu-genai, Linux-only wheels)
+#   Windows:     bitsandbytes nf4 (official prebuilt CUDA kernels; also auto-installed
+#                as a core dep on win32 above)
+quant = [
+    "torchao>=0.5,<0.14; sys_platform != 'win32'",
+    "bitsandbytes>=0.50; sys_platform == 'win32'",
+]
 server = ["fastapi>=0.110", "uvicorn>=0.29", "pydantic>=2"]  # HTTP API (/v1/audio/speech)
 mlx = ["mlx"]  # Apple Silicon 纯 MLX 推理后端 (pip install 'windextts[mlx]')
 

@@ -67,6 +67,7 @@ def from_yaml(path):
     )
 
 
-def load_default_config():
+def load_default_config(weights_dir=None):
     import os
-    return from_yaml(os.environ.get("WINDEXTTS_WEIGHTS_DIR", "/root/IndexTTS-2.5") + "/config.yaml")
+    d = weights_dir or os.environ.get("WINDEXTTS_WEIGHTS_DIR", "/root/IndexTTS-2.5")
+    return from_yaml(os.path.join(d, "config.yaml"))

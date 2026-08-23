@@ -54,7 +54,7 @@ class WIndexTTS:
     # Pure-torch IndexTTS-2.5 pipeline: construct once, then infer() per request.
     def __init__(self, cfg=None, weights_dir=None, device="cuda", dtype=torch.float32,
                  enable_w4a16=False, enable_emo_ref=True, low_vram=False):
-        self.cfg = cfg or load_default_config()
+        self.cfg = cfg or load_default_config(weights_dir)
         self.device, self.dtype = device, dtype
         self.enable_w4a16 = enable_w4a16  # W4A16 INT4 quantization (GPT only)
         self.low_vram = low_vram
@@ -120,7 +120,7 @@ class WIndexTTS:
         cfm = S2MelCFM(self.dit, in_channels=self.cfg.s2mel.dit.in_channels).to(dev).eval()
         self.s2mel = S2Mel(self.length_regulator, cfm).to(dev).eval()
 
-        bcfg = BigVGANConfig.from_json(Path(self.weights.dir) / "hf_cache" / "bigvgan" / "config.json")
+        bcfg = BigVGANConfig.from_json(self.weights.hf_path("bigvgan", "config.json"))
         self.bigvgan = BigVGAN(bcfg).to(dev)
         self.bigvgan.load_official(w.load_bigvgan()); self.bigvgan.eval()
         # Flatten weight_norm -> plain weights: kills the _forward_pre_hook per
@@ -148,13 +148,16 @@ class WIndexTTS:
             self.s2mel_use_graph = True
             mode = "fp16"
             if self.enable_w4a16:
-                # torchao int4 tinygemm requires bf16; GPT-AR greedy identical
-                # in bf16 vs fp16 (101/101). DiT/BigVGAN stay fp16 (bf16
-                # dtype-mix issues).
+                # NOTE: caller-facing dtype must be float16 to enter this path;
+                # GPT alone is cast to bf16 here (torchao int4 tinygemm needs
+                # bf16 activations; GPT-AR greedy identical in bf16 vs fp16,
+                # 101/101). DiT/BigVGAN stay fp16 (bf16 dtype-mix issues).
                 self.gpt.to(torch.bfloat16)
                 self._apply_w4a16()
                 mode = "W4A16 (GPT int4 bf16 + DiT/BigVGAN fp16)"
             print(f">> GPT-AR + BigVGAN + S2Mel-DiT {mode} (CUDA Graph enabled)")
+        elif self.enable_w4a16:
+            raise ValueError(f"enable_w4a16 needs dtype=float16 (got {self.dtype}): int4 fast path lives only in the fp16 branch")
 
         # ref-audio feature cache: (path, mtime) → skips w2v/campplus/mel recompute
         self._ref_cache = {}
@@ -186,18 +189,43 @@ class WIndexTTS:
         return self._qwen_emo
 
     def _apply_w4a16(self, group_size: int = 128) -> None:
-        # INT4 (W4A16) on the GPT body + mel_head via torchao tinygemm (bf16
-        # activations). GPT-AR greedy codes are identical in bf16 vs fp16
-        # (verified 101/101); INT4 adds small quantization error. Optional dep.
+        # INT4 on GPT body + mel_head; per-platform backend, both graph-capture-safe.
+        #   win32: bitsandbytes nf4 — prebuilt kernels ship in the wheel; stock-torch
+        #     low-bit GEMMs (_int_mm / tinygemm) run 4-12x slower than cuBLAS fp16
+        #     there, nf4 ~1.9x faster (decode M=3, sm86). group_size N/A (blocksize=64).
+        #   else: torchao tinygemm, bf16 activations.
+        def swap_bnb(mod):
+            nonlocal n
+            for parent in list(mod.modules()):
+                for name, child in list(parent.named_children()):
+                    if isinstance(child, torch.nn.Linear):
+                        q = bnb.nn.Linear4bit(child.in_features, child.out_features,
+                                              bias=child.bias is not None, compute_dtype=torch.bfloat16)
+                        q.weight.data = child.weight.data.half().cpu()  # stage fp16; Params4bit quantizes on move
+                        if child.bias is not None:
+                            q.bias = torch.nn.Parameter(child.bias.data.cpu())
+                        setattr(parent, name, q); n += 1
+        n = 0
+        if sys.platform == "win32":
+            try:
+                import bitsandbytes as bnb
+            except ImportError as e:
+                raise RuntimeError(f"W4A16 needs bitsandbytes>=0.50 on Windows ({e})") from e
+            swap_bnb(self.gpt.gpt); swap_bnb(self.gpt.mel_head)
+            self.gpt.to(self.device)  # move swapped modules back → nf4 quantize
+            print(f">> W4A16[bnb/nf4]: {n} Linears quantized (bf16 compute)")
+            return
         try:
             from torchao.quantization import int4_weight_only, quantize_
-        except ImportError:
-            print(">> W4A16: torchao not installed, skipping quantization")
-            return
-        quantize_(self.gpt.gpt, int4_weight_only(group_size=group_size),
-                  filter_fn=lambda m, _: isinstance(m, torch.nn.Linear))
-        quantize_(self.gpt.mel_head, int4_weight_only(group_size=group_size))
-        print(f">> W4A16: quantized GPT body + mel_head (int4 tinygemm, group={group_size})")
+        except ImportError as e:
+            print(f">> W4A16: torchao unavailable ({e}); skipping quantization"); return
+        try:
+            quantize_(self.gpt.gpt, int4_weight_only(group_size=group_size),
+                      filter_fn=lambda m, _: isinstance(m, torch.nn.Linear))
+            quantize_(self.gpt.mel_head, int4_weight_only(group_size=group_size))
+        except Exception as e:  # >=0.14 CUDA-int4 needs fbgemm-gpu-genai (no win wheels); 0.13.* = aten path
+            print(f">> W4A16: quantization failed ({e}); continuing unquantized"); return
+        print(f">> W4A16[torchao]: GPT body + mel_head int4 (group={group_size})")
 
     def warmup(self):
         # Pre-capture CUDA Graphs + prime cuDNN autotune (shifts ~1s cold-start

@@ -31,7 +31,7 @@ class WeightLoader:
         return self.dir / name
 
     def hf_path(self, *parts):
-        return self.dir / "hf_cache" / Path(*parts)
+        return self.dir / Path(*parts)   # flat layout since 0.5.0 (w2v-bert-2.0/, bigvgan/, ...)
 
     @staticmethod
     def _load_torch(path):

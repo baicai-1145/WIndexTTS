@@ -8,23 +8,26 @@ import time
 import urllib.request
 from pathlib import Path
 
-REPO = "IndexTeam/IndexTTS-2.5"
-BASE_URL = f"https://modelscope.cn/models/{REPO}/resolve/master"
+# Single source: our fp16 release mirror (optimizer stripped; 4.55GB vs 8.3GB
+# FP32 originals). Flat layout — third-party weights at the subfolder root,
+# matching the on-disk weights dir exactly.
+REPO = "baicai1145/WIndexTTS-Releases"
+BASE_URL = f"https://modelscope.cn/models/{REPO}/resolve/master/IndexTTS-2.5"
 
-# (repo-relative path, required). Order: small config files first so failures
-# happen fast, then the big weights.
+# (repo-relative path = flat on-disk layout). Order: small config files first so
+# failures happen fast, then the big weights.
 FILES: list[tuple[str, bool]] = [
     ("config.yaml", True),
     ("multilingual_zh_ja_yue_char_del.tiktoken", True),
     ("wav2vec2bert_stats.pt", True),
     ("feat1.pt", True),
     ("feat2.pt", True),
-    ("hf_cache/w2v-bert-2.0/config.json", True),
-    ("hf_cache/w2v-bert-2.0/preprocessor_config.json", True),
-    ("hf_cache/bigvgan/config.json", True),
-    ("hf_cache/campplus_cn_common.bin", True),
-    ("hf_cache/bigvgan/bigvgan_generator.pt", True),
-    ("hf_cache/w2v-bert-2.0/model.safetensors", True),
+    ("w2v-bert-2.0/config.json", True),
+    ("w2v-bert-2.0/preprocessor_config.json", True),
+    ("bigvgan/config.json", True),
+    ("campplus_cn_common.bin", True),
+    ("bigvgan/bigvgan_generator.pt", True),
+    ("w2v-bert-2.0/model.safetensors", True),
     ("codec.pth", True),
     ("s2mel.pth", True),
     ("gpt.pth", True),
@@ -49,7 +52,11 @@ progress_hooks: list = []
 
 
 def _notify(msg: str) -> None:
-    print(msg, flush=True)
+    try:
+        print(msg, flush=True)
+    except UnicodeEncodeError:
+        # GBK console / redirected file on zh-CN Windows cannot encode some chars
+        print(msg.encode("ascii", "replace").decode("ascii"), flush=True)
     for h in progress_hooks:
         try:
             h(msg)
@@ -65,25 +72,27 @@ def check_install(model_dir: str | Path) -> tuple[bool, list[str], list[str]]:
 
 
 def _download_one(rel: str, out_dir: Path, retries: int = 3) -> None:
-    url = f"{BASE_URL}/{rel}"
     dest = out_dir / rel
     dest.parent.mkdir(parents=True, exist_ok=True)
+    last: Exception = RuntimeError("no attempt")
 
     for attempt in range(1, retries + 1):
+        pos0 = dest.stat().st_size if dest.exists() else 0
         try:
-            pos = dest.stat().st_size if dest.exists() else 0
-            req = urllib.request.Request(url)
-            if pos:
-                req.add_header("Range", f"bytes={pos}-")
+            req = urllib.request.Request(f"{BASE_URL}/{rel}")
+            if pos0:
+                req.add_header("Range", f"bytes={pos0}-")
             with urllib.request.urlopen(req, timeout=60) as r:
+                if r.status == 206:
+                    # verify the server actually resumed where we asked;
+                    # a mismatched range would corrupt the appended file
+                    cr = r.headers.get("Content-Range", "")
+                    start = int(cr.split()[1].split("-")[0]) if cr else -1
+                    if start != pos0:
+                        raise IOError(f"Content-Range mismatch: asked {pos0}, got {start}")
+                pos, mode = (pos0, "ab") if r.status == 206 else (0, "wb")
                 total = int(r.headers.get("Content-Length", 0)) + pos
-                if r.status == 200 and pos:
-                    # server ignored Range — restart
-                    pos = 0
-                    total = int(r.headers.get("Content-Length", 0))
-                mode = "ab" if pos else "wb"
-                done = pos
-                t0 = time.time()
+                done, t0 = pos, time.time()
                 with open(dest, mode) as f:
                     while True:
                         chunk = r.read(1 << 20)  # 1MB
@@ -98,13 +107,22 @@ def _download_one(rel: str, out_dir: Path, retries: int = 3) -> None:
             if total and done != total:
                 raise IOError(f"size mismatch: {done} != {total}")
             gb = done / 1e9
-            _notify(f"  ✓ {rel}" + (f" ({gb:.2f}GB)" if gb > 0.1 else ""))
+            _notify(f"  [ok] {rel}" + (f" ({gb:.2f}GB)" if gb > 0.1 else ""))
             return
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code == 416 and dest.exists():
+                dest.unlink()  # Range at/beyond EOF: stale local copy — restart fresh
         except Exception as e:  # noqa: BLE001 — retry any network error
-            if attempt == retries:
-                raise
-            _notify(f"  retry {attempt}/{retries} {rel}: {e}")
-            time.sleep(2 * attempt)
+            last = e
+            # roll back appended bytes so a future resume never builds on a poisoned tail
+            if dest.exists() and dest.stat().st_size > pos0:
+                with open(dest, "r+b") as f:
+                    f.truncate(pos0)
+        if attempt == retries:
+            raise last
+        _notify(f"  retry {attempt}/{retries} {rel}: {last}")
+        time.sleep(2 * attempt)
 
 
 def download_model(
@@ -119,7 +137,8 @@ def download_model(
     for rel, req in FILES:
         if not req and not include_qwen:
             continue
-        if only_missing and (out_dir / rel).exists() and (out_dir / rel).stat().st_size > 0:
+        found = out_dir / rel
+        if only_missing and found.exists() and found.stat().st_size > 0:
             continue
         todo.append(rel)
     total_n = len(todo)
@@ -143,8 +162,8 @@ def download_model(
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="windextts-download",
-        description="Download IndexTTS-2.5 weights (~7.5GB) from ModelScope "
-                    "direct links (no SDK needed; resumable).",
+        description="Download IndexTTS-2.5 weights (~4.6GB fp16) from the "
+                    "WIndexTTS-Releases mirror (resumable).",
     )
     p.add_argument("--out", default=None,
                    help="target directory (default: $WINDEXTTS_WEIGHTS_DIR)")
